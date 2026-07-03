@@ -1,0 +1,463 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>Faro Diario — Prototipo</title>
+  <style>
+    /* PROTOTYPE - NOT FOR PRODUCTION
+       Question: Is the light-routing mechanic intuitive without instructions?
+       Date: 2026-06-17 */
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    body {
+      background: #0D1117;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      overflow: hidden;
+    }
+
+    canvas {
+      display: block;
+      cursor: pointer;
+      touch-action: none;
+      max-width: 100vw;
+      max-height: 100vh;
+    }
+
+    #debug {
+      position: fixed;
+      bottom: 8px;
+      left: 50%;
+      transform: translateX(-50%);
+      color: #505A66;
+      font: 10px/1.6 monospace;
+      text-align: center;
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="debug">PROTOTIPO · HTML · 2026-06-17 · click=colocar · click=rotar · click=quitar</div>
+
+<script>
+// ─────────────────────────────────────────────────────────────────────────────
+// PROTOTYPE - NOT FOR PRODUCTION
+// Question: Is the light-routing mechanic intuitive without instructions?
+// Date: 2026-06-17
+// Hypothesis: Players will place and rotate mirrors to route a beam without
+//             any tutorial text — confirmed if they retry at least once and
+//             reach a valid solve.
+// ─────────────────────────────────────────────────────────────────────────────
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+
+// ── Palette (art bible § Color System) ──────────────────────────────────────
+const P = {
+  harborBlack: '#0D1117',
+  deepSwell:   '#151C25',
+  fogGrey:     '#505A66',
+  keepersGold: '#F0A830',
+  paleKeeper:  '#F5E8CC',
+  chartBlue:   '#2D5A8A',
+};
+
+// ── Layout ───────────────────────────────────────────────────────────────────
+const CELL = 72;      // px per cell
+const GAP  = 4;       // px between cells
+const COLS = 6;
+const ROWS = 6;
+const BOARD_W = COLS * CELL + (COLS - 1) * GAP;  // 452
+const BOARD_H = ROWS * CELL + (ROWS - 1) * GAP;  // 452
+const PAD_X   = 96;   // left/right margin (icon space)
+const PAD_TOP = 64;
+const PAD_BOT = 52;
+const W = BOARD_W + PAD_X * 2;   // 644
+const H = BOARD_H + PAD_TOP + PAD_BOT;  // 568
+
+// DPI scaling for crisp rendering on retina screens
+const DPR = Math.min(window.devicePixelRatio || 1, 2);
+canvas.width  = W * DPR;
+canvas.height = H * DPR;
+canvas.style.width  = W + 'px';
+canvas.style.height = H + 'px';
+ctx.scale(DPR, DPR);
+
+// Board origin (top-left of grid area within canvas)
+const BX = PAD_X;
+const BY = PAD_TOP;
+
+// ── Puzzle config ────────────────────────────────────────────────────────────
+// Faro (lighthouse): left edge, beam enters going RIGHT at row 1
+// Barco (ship):      right edge, beam must exit going RIGHT at row 4
+// Solution: \ at [col=2, row=1] and \ at [col=2, row=4]
+// Path shape: Z (right → down → right)
+const FARO_ROW  = 1;
+const BARCO_ROW = 4;
+
+// ── State ────────────────────────────────────────────────────────────────────
+// null = empty, '/' = forward-slash mirror, '\\' = backslash mirror
+const grid = Array.from({ length: ROWS }, () => Array(COLS).fill(null));
+
+let hoverCell = null;  // {col, row} | null
+let frame     = 0;
+let solved    = false;
+let solvedFirstFrame = -1;  // for entrance animation
+
+// ── Coordinate helpers ───────────────────────────────────────────────────────
+const cx = col => BX + col * (CELL + GAP) + CELL / 2;  // cell center x
+const cy = row => BY + row * (CELL + GAP) + CELL / 2;  // cell center y
+const cl = col => BX + col * (CELL + GAP);              // cell left edge
+const ct = row => BY + row * (CELL + GAP);              // cell top edge
+
+// ── Hit detection ────────────────────────────────────────────────────────────
+function hitCell(px, py) {
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      if (px >= cl(c) && px < cl(c) + CELL && py >= ct(r) && py < ct(r) + CELL)
+        return { col: c, row: r };
+    }
+  }
+  return null;
+}
+
+function canvasPoint(e) {
+  const rect = canvas.getBoundingClientRect();
+  const sx = W / rect.width;   // scale factor (CSS size vs logical size)
+  const sy = H / rect.height;
+  const src = e.touches ? e.touches[0] : e;
+  return {
+    x: (src.clientX - rect.left) * sx,
+    y: (src.clientY - rect.top)  * sy,
+  };
+}
+
+// ── Beam calculation ─────────────────────────────────────────────────────────
+// Mirror reflection rules (verified):
+//   '/' : [dx,dy] → [-dy,-dx]   (RIGHT→UP, LEFT→DOWN, UP→RIGHT, DOWN→LEFT)
+//   '\' : [dx,dy] → [ dy, dx]   (RIGHT→DOWN, LEFT→UP, UP→LEFT, DOWN→RIGHT)
+function calcBeam() {
+  const pts = [];
+  let col = 0, row = FARO_ROW;
+  let dx = 1, dy = 0;  // start going RIGHT
+
+  // Beam enters from faro icon (left margin)
+  pts.push({ x: PAD_X / 2, y: cy(FARO_ROW) });
+
+  for (let step = 0; step < COLS * ROWS * 3; step++) {
+    pts.push({ x: cx(col), y: cy(row) });
+
+    // Apply mirror at current cell
+    const m = grid[row][col];
+    if (m === '/')  [dx, dy] = [-dy, -dx];
+    if (m === '\\') [dx, dy] = [ dy,  dx];
+
+    // Advance to next cell
+    const nc = col + dx;
+    const nr = row + dy;
+
+    // Exit check
+    if (nc < 0 || nc >= COLS || nr < 0 || nr >= ROWS) {
+      // Compute exit point on board boundary
+      let exitX, exitY;
+      let reached = false;
+      if (dx === 1 && nc >= COLS) {
+        reached = (row === BARCO_ROW);
+        exitX = reached ? W - PAD_X / 2 : BX + BOARD_W + 6;
+        exitY = cy(row);
+      } else if (dx === -1 && nc < 0) {
+        exitX = BX - 6;
+        exitY = cy(row);
+      } else if (dy === 1 && nr >= ROWS) {
+        exitX = cx(col);
+        exitY = BY + BOARD_H + 6;
+      } else {
+        exitX = cx(col);
+        exitY = BY - 6;
+      }
+      pts.push({ x: exitX, y: exitY });
+      return { pts, reached };
+    }
+
+    col = nc;
+    row = nr;
+  }
+  return { pts, reached: false };
+}
+
+// ── Drawing helpers ──────────────────────────────────────────────────────────
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y,     x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x,     y + h, r);
+  ctx.arcTo(x,     y + h, x,     y,     r);
+  ctx.arcTo(x,     y,     x + w, y,     r);
+  ctx.closePath();
+}
+
+function drawBeam(pts, reached) {
+  if (pts.length < 2) return;
+  ctx.save();
+  // Draw three passes: wide soft glow → medium glow → crisp core
+  const passes = [
+    { w: 20, alpha: 0.07 },
+    { w: 9,  alpha: 0.20 },
+    { w: 2.5, alpha: reached ? 1.0 : 0.72 },
+  ];
+  for (const pass of passes) {
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y);
+    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+    ctx.strokeStyle   = P.keepersGold;
+    ctx.lineWidth     = pass.w;
+    ctx.globalAlpha   = pass.alpha;
+    ctx.shadowColor   = P.keepersGold;
+    ctx.shadowBlur    = pass.w * 1.8;
+    ctx.lineCap       = 'round';
+    ctx.lineJoin      = 'round';
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawMirrors() {
+  const M = 15;  // margin from cell edge
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      const m = grid[r][c];
+      if (!m) continue;
+      const l = cl(c), t = ct(r);
+      ctx.save();
+      ctx.strokeStyle = P.paleKeeper;
+      ctx.lineWidth   = 3.5;
+      ctx.lineCap     = 'round';
+      ctx.shadowColor = P.paleKeeper;
+      ctx.shadowBlur  = 8;
+      ctx.globalAlpha = 0.92;
+      ctx.beginPath();
+      if (m === '/') {
+        ctx.moveTo(l + M,        t + CELL - M);
+        ctx.lineTo(l + CELL - M, t + M);
+      } else {
+        ctx.moveTo(l + M,        t + M);
+        ctx.lineTo(l + CELL - M, t + CELL - M);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+}
+
+function drawFaroIcon(beamReached) {
+  const x = PAD_X / 2;
+  const y = cy(FARO_ROW);
+  ctx.save();
+  // Outer soft halo
+  ctx.beginPath();
+  ctx.arc(x, y, 24, 0, Math.PI * 2);
+  ctx.strokeStyle = P.keepersGold;
+  ctx.lineWidth   = 1;
+  ctx.globalAlpha = 0.12;
+  ctx.stroke();
+  // Inner ring
+  ctx.beginPath();
+  ctx.arc(x, y, 13, 0, Math.PI * 2);
+  ctx.globalAlpha = 0.24;
+  ctx.stroke();
+  // Core dot (lighthouse light)
+  ctx.beginPath();
+  ctx.arc(x, y, 6, 0, Math.PI * 2);
+  ctx.fillStyle   = P.keepersGold;
+  ctx.globalAlpha = 0.9;
+  ctx.shadowColor = P.keepersGold;
+  ctx.shadowBlur  = 10;
+  ctx.fill();
+  // Direction arrow → (subtle, not an instruction — just motion hint)
+  ctx.globalAlpha = 0.22;
+  ctx.shadowBlur  = 0;
+  ctx.beginPath();
+  ctx.moveTo(x + 10, y);
+  ctx.lineTo(x + 22, y);
+  ctx.moveTo(x + 18, y - 4);
+  ctx.lineTo(x + 22, y);
+  ctx.lineTo(x + 18, y + 4);
+  ctx.strokeStyle = P.keepersGold;
+  ctx.lineWidth   = 1.5;
+  ctx.lineCap     = 'round';
+  ctx.stroke();
+  // Label
+  ctx.font        = '10px Georgia, serif';
+  ctx.fillStyle   = P.paleKeeper;
+  ctx.globalAlpha = 0.42;
+  ctx.shadowBlur  = 0;
+  ctx.textAlign   = 'center';
+  ctx.fillText('FARO', x, y + 28);
+  ctx.restore();
+}
+
+function drawBarcoIcon(reached) {
+  const x = W - PAD_X / 2;
+  const y = cy(BARCO_ROW);
+  const color = reached ? P.keepersGold : P.chartBlue;
+  ctx.save();
+  // Outer ring (glows when reached)
+  ctx.beginPath();
+  ctx.arc(x, y, 24, 0, Math.PI * 2);
+  ctx.strokeStyle = color;
+  ctx.lineWidth   = 1.5;
+  ctx.globalAlpha = reached ? 0.35 : 0.15;
+  ctx.shadowColor = color;
+  ctx.shadowBlur  = reached ? 16 : 0;
+  ctx.stroke();
+  // Core dot
+  ctx.beginPath();
+  ctx.arc(x, y, 6, 0, Math.PI * 2);
+  ctx.fillStyle   = color;
+  ctx.globalAlpha = reached ? 1.0 : 0.65;
+  ctx.shadowColor = color;
+  ctx.shadowBlur  = reached ? 20 : 6;
+  ctx.fill();
+  // Label
+  ctx.font        = '10px Georgia, serif';
+  ctx.fillStyle   = P.paleKeeper;
+  ctx.globalAlpha = reached ? 0.75 : 0.42;
+  ctx.shadowBlur  = 0;
+  ctx.textAlign   = 'center';
+  ctx.fillText('BARCO', x, y + 28);
+  ctx.restore();
+}
+
+// ── Victory overlay ──────────────────────────────────────────────────────────
+function drawVictory(age) {
+  const alpha = Math.min(1, age / 30);
+  const pulse  = 0.82 + 0.18 * Math.sin(frame * 0.045);
+  ctx.save();
+  // Status text at bottom
+  ctx.textAlign   = 'center';
+  ctx.font        = '15px Georgia, serif';
+  ctx.fillStyle   = P.keepersGold;
+  ctx.globalAlpha = alpha * pulse;
+  ctx.shadowColor = P.keepersGold;
+  ctx.shadowBlur  = 14;
+  ctx.fillText('✦  ¡Guiado!  ✦', W / 2, H - 18);
+  ctx.restore();
+}
+
+// ── Main render loop ─────────────────────────────────────────────────────────
+function draw() {
+  frame++;
+  ctx.clearRect(0, 0, W, H);
+
+  // ── Background
+  ctx.fillStyle = P.harborBlack;
+  ctx.fillRect(0, 0, W, H);
+
+  // ── Title
+  ctx.save();
+  ctx.font        = '13px Georgia, serif';
+  ctx.fillStyle   = P.paleKeeper;
+  ctx.globalAlpha = 0.35;
+  ctx.textAlign   = 'center';
+  ctx.fillText('FARO DIARIO', W / 2, 36);
+  ctx.restore();
+
+  // ── Grid cells
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      const isHover = hoverCell && hoverCell.col === c && hoverCell.row === r;
+      ctx.fillStyle = isHover ? '#1A2737' : P.deepSwell;
+      roundRect(cl(c), ct(r), CELL, CELL, 3);
+      ctx.fill();
+    }
+  }
+
+  // ── Row indicators (very subtle, helps player see row alignment)
+  ctx.save();
+  ctx.strokeStyle = P.fogGrey;
+  ctx.lineWidth   = 1;
+  ctx.globalAlpha = 0.06;
+  ctx.setLineDash([3, 6]);
+  for (let r = 0; r < ROWS; r++) {
+    ctx.beginPath();
+    ctx.moveTo(BX, cy(r));
+    ctx.lineTo(BX + BOARD_W, cy(r));
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
+  ctx.restore();
+
+  // ── Beam (drawn under mirrors)
+  const { pts, reached } = calcBeam();
+  solved = reached;
+  if (solved && solvedFirstFrame < 0) solvedFirstFrame = frame;
+  drawBeam(pts, reached);
+
+  // ── Mirrors (drawn over beam)
+  drawMirrors();
+
+  // ── Faro & Barco icons
+  drawFaroIcon(reached);
+  drawBarcoIcon(reached);
+
+  // ── Status / hint text
+  if (!solved) {
+    ctx.save();
+    ctx.textAlign   = 'center';
+    ctx.font        = '12px Georgia, serif';
+    ctx.fillStyle   = P.fogGrey;
+    ctx.globalAlpha = 0.55;
+    ctx.fillText('guía la luz hasta el barco', W / 2, H - 18);
+    ctx.restore();
+  } else {
+    drawVictory(frame - solvedFirstFrame);
+  }
+
+  requestAnimationFrame(draw);
+}
+
+// ── Input handlers ───────────────────────────────────────────────────────────
+function handleTap(px, py) {
+  const cell = hitCell(px, py);
+  if (!cell) return;
+  const { col, row } = cell;
+  const cur = grid[row][col];
+  // Cycle: null → '/' → '\\' → null
+  grid[row][col] = cur === null ? '/' : cur === '/' ? '\\' : null;
+  // Reset solved animation if board changes
+  if (!calcBeam().reached) {
+    solvedFirstFrame = -1;
+  }
+}
+
+canvas.addEventListener('click', e => {
+  const { x, y } = canvasPoint(e);
+  handleTap(x, y);
+});
+
+canvas.addEventListener('mousemove', e => {
+  const { x, y } = canvasPoint(e);
+  hoverCell = hitCell(x, y);
+  canvas.style.cursor = hoverCell ? 'pointer' : 'default';
+});
+
+canvas.addEventListener('mouseleave', () => {
+  hoverCell = null;
+});
+
+canvas.addEventListener('touchstart', e => {
+  e.preventDefault();  // prevents ghost click
+  const { x, y } = canvasPoint(e);
+  handleTap(x, y);
+}, { passive: false });
+
+// ── Start ────────────────────────────────────────────────────────────────────
+draw();
+</script>
+</body>
+</html>

@@ -1,0 +1,454 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>Faro Diario — Prototipo v2</title>
+  <style>
+    /* PROTOTYPE v2 - NOT FOR PRODUCTION
+       Adds: multiple levels, walls, Lúmenes efficiency scoring (vs solver-computed par).
+       Goal: a more game-like build to playtest progression + the mastery axis.
+       Date: 2026-06-19 */
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    html, body {
+      background: #0D1117;
+      min-height: 100vh;
+    }
+    body {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      padding: 12px;
+      font-family: Georgia, serif;
+      color: #F5E8CC;
+      -webkit-user-select: none;
+      user-select: none;
+    }
+
+    #hud {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 2px;
+      text-align: center;
+    }
+    #level-name { font-size: 15px; color: #F0A830; letter-spacing: 0.5px; }
+    #stats { font-size: 12px; color: #8A96A6; }
+    #lumenes {
+      font-size: 13px;
+      color: #F0A830;
+      min-height: 18px;
+      letter-spacing: 1px;
+    }
+
+    canvas {
+      display: block;
+      cursor: pointer;
+      touch-action: none;
+      max-width: 100vw;
+      border-radius: 4px;
+    }
+
+    #controls { display: flex; gap: 10px; }
+    button {
+      font-family: Georgia, serif;
+      font-size: 13px;
+      color: #F5E8CC;
+      background: #151C25;
+      border: 1px solid #2D5A8A;
+      border-radius: 4px;
+      padding: 8px 18px;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    button:hover { background: #1A2737; border-color: #F0A830; }
+    button:disabled { opacity: 0.3; cursor: default; border-color: #2D5A8A; background: #151C25; }
+    #next { border-color: #F0A830; color: #F0A830; }
+
+    #footer {
+      color: #505A66;
+      font: 10px/1.6 monospace;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <div id="hud">
+    <div id="level-name">— · —</div>
+    <div id="stats">Espejos: 0 · Par: —</div>
+    <div id="lumenes">&nbsp;</div>
+  </div>
+  <canvas id="c"></canvas>
+  <div id="controls">
+    <button id="reset">Reiniciar</button>
+    <button id="next" disabled>Siguiente faro →</button>
+  </div>
+  <div id="footer">PROTOTIPO v2 · HTML · 2026-06-19 · toca una celda: vacío → / → \ → vacío · gris = muro</div>
+
+<script>
+// ─────────────────────────────────────────────────────────────────────────────
+// PROTOTYPE v2 - NOT FOR PRODUCTION  (throwaway; never migrate to production)
+// Adds multi-level progression, wall obstacles, and Lúmenes efficiency scoring.
+// Lúmenes = round(1000 * par / mirrors_used)  → optimal solve scores ≥1000.
+// "par" (minimum mirrors) is computed by an embedded solver at load — not guessed.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// ── Palette (art bible § Color System) ──────────────────────────────────────
+const P = {
+  harborBlack: '#0D1117',
+  deepSwell:   '#151C25',
+  wallGrey:    '#262E38',
+  fogGrey:     '#505A66',
+  keepersGold: '#F0A830',
+  paleKeeper:  '#F5E8CC',
+  chartBlue:   '#2D5A8A',
+};
+
+// ── Layout ───────────────────────────────────────────────────────────────────
+const CELL = 64, GAP = 4, COLS = 6, ROWS = 6;
+const BOARD_W = COLS * CELL + (COLS - 1) * GAP;
+const BOARD_H = ROWS * CELL + (ROWS - 1) * GAP;
+const PAD_X = 84, PAD_TOP = 16, PAD_BOT = 16;
+const W = BOARD_W + PAD_X * 2;
+const H = BOARD_H + PAD_TOP + PAD_BOT;
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const DPR = Math.min(window.devicePixelRatio || 1, 2);
+canvas.width = W * DPR; canvas.height = H * DPR;
+canvas.style.width = W + 'px'; canvas.style.height = H + 'px';
+ctx.scale(DPR, DPR);
+
+const BX = PAD_X, BY = PAD_TOP;
+const cx = col => BX + col * (CELL + GAP) + CELL / 2;
+const cy = row => BY + row * (CELL + GAP) + CELL / 2;
+const cl = col => BX + col * (CELL + GAP);
+const ct = row => BY + row * (CELL + GAP);
+
+// ── Levels ────────────────────────────────────────────────────────────────────
+// Faro enters left edge going RIGHT at faroRow; barco needs the beam to exit the
+// right edge (going right) at barcoRow. walls = blocked cells [col,row].
+const LEVELS = [
+  { name: '1 · El primer rayo', faroRow: 1, barcoRow: 4, walls: [] },
+  { name: '2 · Esquinas',       faroRow: 0, barcoRow: 5, walls: [] },
+  { name: '3 · Bloqueado',      faroRow: 1, barcoRow: 4, walls: [[2,4]] },
+  { name: '4 · El muro',        faroRow: 1, barcoRow: 4, walls: [[2,1],[2,4]] },
+  { name: '5 · Laberinto',      faroRow: 0, barcoRow: 5, walls: [[2,0],[2,5],[4,2],[1,3]] },
+];
+
+// ── Minimal-mirror solver (computes true par per level) ──────────────────────
+function solvePar(faroRow, barcoRow, walls, maxMirrors = 6) {
+  const wallSet = new Set(walls.map(w => w[0] + ',' + w[1]));
+  let best = Infinity;
+  function dfs(col, row, dx, dy, placed, mcount, steps) {
+    if (steps > 400 || mcount >= best) return;
+    const key = col + ',' + row;
+    if (wallSet.has(key)) return;
+    const ex = placed.get(key);
+    const go = (ndx, ndy, mc) => {
+      const nc = col + ndx, nr = row + ndy;
+      if (nc < 0 || nc >= COLS || nr < 0 || nr >= ROWS) {
+        if (ndx === 1 && nc >= COLS && row === barcoRow) best = Math.min(best, mc);
+        return;
+      }
+      dfs(nc, nr, ndx, ndy, placed, mc, steps + 1);
+    };
+    if (ex === '.') go(dx, dy, mcount);
+    else if (ex === '/') go(-dy, -dx, mcount);
+    else if (ex === '\\') go(dy, dx, mcount);
+    else {
+      placed.set(key, '.'); go(dx, dy, mcount); placed.delete(key);
+      if (mcount < maxMirrors) {
+        placed.set(key, '/');  go(-dy, -dx, mcount + 1); placed.delete(key);
+        placed.set(key, '\\'); go(dy, dx, mcount + 1);   placed.delete(key);
+      }
+    }
+  }
+  dfs(0, faroRow, 1, 0, new Map(), 0, 0);
+  return best;
+}
+
+// Pre-compute par for every level once (and sanity-check solvability).
+for (const lv of LEVELS) {
+  lv.par = solvePar(lv.faroRow, lv.barcoRow, lv.walls);
+  lv.wallSet = new Set(lv.walls.map(w => w[0] + ',' + w[1]));
+  if (lv.par === Infinity) console.warn('Nivel irresoluble:', lv.name);
+}
+
+// ── State ────────────────────────────────────────────────────────────────────
+let levelIndex = 0;
+let level = LEVELS[0];
+let grid = Array.from({ length: ROWS }, () => Array(COLS).fill(null));
+let hoverCell = null;
+let frame = 0;
+let solved = false;
+let solvedFirstFrame = -1;
+let lumenes = 0;
+const bestLum = Array(LEVELS.length).fill(0);
+
+function loadLevel(i) {
+  levelIndex = ((i % LEVELS.length) + LEVELS.length) % LEVELS.length;
+  level = LEVELS[levelIndex];
+  grid = Array.from({ length: ROWS }, () => Array(COLS).fill(null));
+  solved = false; solvedFirstFrame = -1; lumenes = 0;
+  updateHUD();
+}
+
+function resetLevel() {
+  grid = Array.from({ length: ROWS }, () => Array(COLS).fill(null));
+  solved = false; solvedFirstFrame = -1; lumenes = 0;
+  updateHUD();
+}
+
+function mirrorsUsed() {
+  let n = 0;
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) if (grid[r][c]) n++;
+  return n;
+}
+
+// ── Beam calculation (with walls) ────────────────────────────────────────────
+function calcBeam() {
+  const pts = [];
+  let col = 0, row = level.faroRow, dx = 1, dy = 0;
+  pts.push({ x: PAD_X / 2, y: cy(level.faroRow) });
+
+  for (let step = 0; step < COLS * ROWS * 4; step++) {
+    pts.push({ x: cx(col), y: cy(row) });
+    const m = grid[row][col];
+    if (m === '/')  [dx, dy] = [-dy, -dx];
+    if (m === '\\') [dx, dy] = [ dy,  dx];
+
+    const nc = col + dx, nr = row + dy;
+
+    // Board exit
+    if (nc < 0 || nc >= COLS || nr < 0 || nr >= ROWS) {
+      let exitX, exitY, reached = false;
+      if (dx === 1 && nc >= COLS) {
+        reached = (row === level.barcoRow);
+        exitX = reached ? W - PAD_X / 2 : BX + BOARD_W + 6;
+        exitY = cy(row);
+      } else if (dx === -1 && nc < 0) { exitX = BX - 6; exitY = cy(row); }
+      else if (dy === 1 && nr >= ROWS) { exitX = cx(col); exitY = BY + BOARD_H + 6; }
+      else { exitX = cx(col); exitY = BY - 6; }
+      pts.push({ x: exitX, y: exitY });
+      return { pts, reached };
+    }
+
+    // Wall block — beam stops at the boundary of the current cell
+    if (level.wallSet.has(nc + ',' + nr)) {
+      pts.push({ x: cx(col) + dx * CELL * 0.5, y: cy(row) + dy * CELL * 0.5 });
+      return { pts, reached: false };
+    }
+
+    col = nc; row = nr;
+  }
+  return { pts, reached: false };
+}
+
+// ── Drawing ────────────────────────────────────────────────────────────────────
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function drawBeam(pts, reached) {
+  if (pts.length < 2) return;
+  ctx.save();
+  const passes = [
+    { w: 18, alpha: 0.07 },
+    { w: 8,  alpha: 0.20 },
+    { w: 2.5, alpha: reached ? 1.0 : 0.70 },
+  ];
+  for (const pass of passes) {
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y);
+    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+    ctx.strokeStyle = P.keepersGold;
+    ctx.lineWidth = pass.w;
+    ctx.globalAlpha = pass.alpha;
+    ctx.shadowColor = P.keepersGold;
+    ctx.shadowBlur = pass.w * 1.8;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawWalls() {
+  ctx.save();
+  for (const [c, r] of level.walls) {
+    ctx.fillStyle = P.wallGrey;
+    roundRect(cl(c), ct(r), CELL, CELL, 3);
+    ctx.fill();
+    // subtle hatch so it reads as "solid / impassable"
+    ctx.strokeStyle = P.fogGrey;
+    ctx.globalAlpha = 0.25;
+    ctx.lineWidth = 1;
+    for (let o = -CELL; o < CELL; o += 8) {
+      ctx.beginPath();
+      ctx.moveTo(cl(c) + Math.max(0, o), ct(r) + Math.max(0, -o));
+      ctx.lineTo(cl(c) + Math.min(CELL, o + CELL), ct(r) + Math.min(CELL, CELL - o));
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+  }
+  ctx.restore();
+}
+
+function drawMirrors() {
+  const M = 14;
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+    const m = grid[r][c];
+    if (!m) continue;
+    const l = cl(c), t = ct(r);
+    ctx.save();
+    ctx.strokeStyle = P.paleKeeper;
+    ctx.lineWidth = 3.5;
+    ctx.lineCap = 'round';
+    ctx.shadowColor = P.paleKeeper;
+    ctx.shadowBlur = 8;
+    ctx.globalAlpha = 0.92;
+    ctx.beginPath();
+    if (m === '/') { ctx.moveTo(l + M, t + CELL - M); ctx.lineTo(l + CELL - M, t + M); }
+    else { ctx.moveTo(l + M, t + M); ctx.lineTo(l + CELL - M, t + CELL - M); }
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function drawNode(x, y, color, glow, label) {
+  ctx.save();
+  ctx.beginPath(); ctx.arc(x, y, 22, 0, Math.PI * 2);
+  ctx.strokeStyle = color; ctx.lineWidth = 1.5;
+  ctx.globalAlpha = glow ? 0.35 : 0.14;
+  ctx.shadowColor = color; ctx.shadowBlur = glow ? 16 : 0;
+  ctx.stroke();
+  ctx.beginPath(); ctx.arc(x, y, 6, 0, Math.PI * 2);
+  ctx.fillStyle = color; ctx.globalAlpha = glow ? 1.0 : 0.7;
+  ctx.shadowColor = color; ctx.shadowBlur = glow ? 18 : 6;
+  ctx.fill();
+  ctx.font = '10px Georgia, serif'; ctx.fillStyle = P.paleKeeper;
+  ctx.globalAlpha = glow ? 0.75 : 0.42; ctx.shadowBlur = 0; ctx.textAlign = 'center';
+  ctx.fillText(label, x, y + 28);
+  ctx.restore();
+}
+
+function draw() {
+  frame++;
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = P.harborBlack;
+  ctx.fillRect(0, 0, W, H);
+
+  // cells
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+    if (level.wallSet.has(c + ',' + r)) continue;
+    const isHover = hoverCell && hoverCell.col === c && hoverCell.row === r;
+    ctx.fillStyle = isHover ? '#1A2737' : P.deepSwell;
+    roundRect(cl(c), ct(r), CELL, CELL, 3);
+    ctx.fill();
+  }
+
+  drawWalls();
+
+  const { pts, reached } = calcBeam();
+  if (reached && !solved) {
+    // first frame solved → score it
+    solved = true;
+    solvedFirstFrame = frame;
+    const used = mirrorsUsed();
+    lumenes = used > 0 ? Math.round(1000 * level.par / used) : 0;
+    bestLum[levelIndex] = Math.max(bestLum[levelIndex], lumenes);
+    updateHUD();
+  } else if (!reached && solved) {
+    // board changed after a solve — keep progression unlocked, drop live score
+    solved = false; solvedFirstFrame = -1; lumenes = 0;
+    updateHUD();
+  }
+  // "Siguiente" unlocks once this level has been solved at least once this session
+  document.getElementById('next').disabled = bestLum[levelIndex] === 0;
+
+  drawBeam(pts, reached);
+  drawMirrors();
+  drawNode(PAD_X / 2, cy(level.faroRow), P.keepersGold, true, 'FARO');
+  drawNode(W - PAD_X / 2, cy(level.barcoRow), reached ? P.keepersGold : P.chartBlue, reached, 'BARCO');
+
+  requestAnimationFrame(draw);
+}
+
+// ── HUD ────────────────────────────────────────────────────────────────────────
+function updateHUD() {
+  document.getElementById('level-name').textContent =
+    `FARO ${levelIndex + 1}/${LEVELS.length} — ${level.name.replace(/^\d+ · /, '')}`;
+  const used = mirrorsUsed();
+  document.getElementById('stats').textContent =
+    `Espejos: ${used} · Par óptimo: ${level.par}`;
+  const lumEl = document.getElementById('lumenes');
+  if (solved) {
+    const tag = used <= level.par ? '✦ ÓPTIMO ✦' : '';
+    lumEl.innerHTML = `${lumenes} Lúmenes ${tag}`;
+  } else {
+    lumEl.innerHTML = '&nbsp;';
+  }
+}
+
+// ── Input ────────────────────────────────────────────────────────────────────
+function hitCell(px, py) {
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++)
+    if (px >= cl(c) && px < cl(c) + CELL && py >= ct(r) && py < ct(r) + CELL)
+      return { col: c, row: r };
+  return null;
+}
+
+function canvasPoint(e) {
+  const rect = canvas.getBoundingClientRect();
+  const sx = W / rect.width, sy = H / rect.height;
+  const src = e.touches ? e.touches[0] : e;
+  return { x: (src.clientX - rect.left) * sx, y: (src.clientY - rect.top) * sy };
+}
+
+function handleTap(px, py) {
+  const cell = hitCell(px, py);
+  if (!cell) return;
+  const { col, row } = cell;
+  if (level.wallSet.has(col + ',' + row)) return;  // can't place on walls
+  const cur = grid[row][col];
+  grid[row][col] = cur === null ? '/' : cur === '/' ? '\\' : null;
+  updateHUD();
+}
+
+canvas.addEventListener('click', e => { const { x, y } = canvasPoint(e); handleTap(x, y); });
+canvas.addEventListener('mousemove', e => {
+  const { x, y } = canvasPoint(e);
+  hoverCell = hitCell(x, y);
+  if (hoverCell && level.wallSet.has(hoverCell.col + ',' + hoverCell.row)) hoverCell = null;
+  canvas.style.cursor = hoverCell ? 'pointer' : 'default';
+});
+canvas.addEventListener('mouseleave', () => { hoverCell = null; });
+canvas.addEventListener('touchstart', e => {
+  e.preventDefault();
+  const { x, y } = canvasPoint(e);
+  handleTap(x, y);
+}, { passive: false });
+
+document.getElementById('reset').addEventListener('click', resetLevel);
+document.getElementById('next').addEventListener('click', () => {
+  loadLevel(levelIndex + 1);
+  document.getElementById('next').disabled = true;
+});
+
+// ── Start ────────────────────────────────────────────────────────────────────
+loadLevel(0);
+document.getElementById('next').disabled = true;
+draw();
+</script>
+</body>
+</html>
